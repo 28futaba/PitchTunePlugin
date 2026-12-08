@@ -137,18 +137,39 @@ private:
 
 //==============================================================================
 /**
-    A timeline component that draws a grid of MIDI notes (vertical) against time in seconds (horizontal).
-    It renders detected audio blocks as rectangles with pitch curve overlays and handles drag-to-transpose,
-    Alt+drag fine cent tuning, right-click note splitting, Shift+right-click merging,
-    double-click pitch reset, and Ctrl+mouse-wheel horizontal timeline zooming.
-    Also handles clicking/dragging on the piano keys on the left margin to audition notes.
+    A timeline component that draws a grid of MIDI notes (vertical) against DAW musical bars/beats
+    (horizontal). Supports hybrid Pitch/Timing editing:
+      - Pitch mode: drag note body vertically for semitones (Alt for cents), drag edges to stretch timing
+      - Timing mode: drag note body horizontally to slide timing, drag edges to stretch timing
+      - Musical beat grid synced to host BPM/time-signature with selectable Snap (Off, 1/4, 1/8, 1/16)
+      - Right-click split, Shift+Right-click merge, Double-click reset, Ctrl+Wheel zoom, keyboard audition
 */
 class PianoRollComponent : public juce::Component,
                            public juce::Timer
 {
 public:
+    enum class EditMode
+    {
+        Pitch = 0,
+        Timing = 1
+    };
+
+    enum class SnapDivision
+    {
+        Off = 0,
+        Quarter = 1,
+        Eighth = 2,
+        Sixteenth = 3
+    };
+
     PianoRollComponent (PitchTunePluginAudioProcessor& processor);
     ~PianoRollComponent() override;
+
+    void setEditMode (EditMode mode);
+    EditMode getEditMode() const noexcept { return editMode; }
+
+    void setSnapDivision (SnapDivision div);
+    SnapDivision getSnapDivision() const noexcept { return snapDivision; }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -156,7 +177,8 @@ public:
     // Timer callback to poll DAW playback position and refresh region status
     void timerCallback() override;
 
-    // Mouse handlers to audition piano keys, drag/split/merge/reset note blocks, and zoom timeline
+    // Mouse handlers
+    void mouseMove (const juce::MouseEvent& event) override;
     void mouseDown (const juce::MouseEvent& event) override;
     void mouseDrag (const juce::MouseEvent& event) override;
     void mouseUp (const juce::MouseEvent& event) override;
@@ -165,7 +187,29 @@ public:
     void mouseWheelMove (const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel) override;
 
 private:
-    // Helper coordinates mappings
+    enum class DragKind
+    {
+        None,
+        Pitch,
+        MoveTiming,
+        StretchLeft,
+        StretchRight
+    };
+
+    struct MusicalGridInfo
+    {
+        double bpm = 120.0;
+        int tsNum = 4;
+        int tsDenom = 4;
+        double gridOriginSec = 0.0;
+        double quarterSec = 0.5;
+        double beatSec = 0.5;
+        double barSec = 2.0;
+    };
+
+    // Helper coordinates & musical grid mappings
+    MusicalGridInfo getMusicalGridInfo() const noexcept;
+    double snapPlaybackTime (double playbackSec, bool bypassSnap) const noexcept;
     float timeToX (double timeInSeconds) const noexcept;
     double xToTime (float x) const noexcept;
     float noteToY (int midiNote) const noexcept;
@@ -180,6 +224,9 @@ private:
    #if JUCE_WINDOWS
     PianoTonePlayer tonePlayer;
    #endif
+
+    EditMode editMode { EditMode::Pitch };
+    SnapDivision snapDivision { SnapDivision::Sixteenth };
 
     // Lock-free UI snapshot cache per ARA region (reloaded only when notesVersion changes)
     struct CachedRegionNotes
@@ -201,11 +248,21 @@ private:
     bool isPressingKeyboard { false };
     int pressedKeyboardNote { -1 };
 
-    // Active drag-and-drop state (stored by index under region notesLock)
+    // Hover visual feedback (computed lock-free from regionNoteCache)
+    PitchTunePluginPlaybackRegion* hoveredRegion { nullptr };
+    int hoveredNoteIndex { -1 };
+    int hoveredEdgeSide { -2 }; // -2=none, -1=left edge, 0=body, +1=right edge
+
+    // Active drag-and-drop state
+    DragKind activeDragKind { DragKind::None };
     int activeDragNoteIndex { -1 };
     PitchTunePluginPlaybackRegion* activeDragRegion { nullptr };
     int initialDragNoteMidi { 0 };
     float initialDragNoteCents { 0.0f };
+    double initialDragEditedStart { 0.0 };
+    double initialDragEditedEnd { 0.0 };
+    bool dragCoupleLeftLegato { false };
+    bool dragCoupleRightLegato { false };
     juce::Point<int> dragStartPos;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PianoRollComponent)

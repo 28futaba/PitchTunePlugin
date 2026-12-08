@@ -99,7 +99,8 @@ public:
 //==============================================================================
 /**
     ARA Playback Region represents a single audio clip in the DAW.
-    It manages the captured audio and hosts the pitch analysis (notes and curve).
+    It manages the captured audio, pitch analysis (notes and curve), and
+    non-destructive piecewise-linear timing warp edits.
 */
 class PitchTunePluginPlaybackRegion : public juce::ARAPlaybackRegion
 {
@@ -110,14 +111,23 @@ public:
     // Represents a detected/edited musical note block
     struct Note
     {
-        double startTime = 0.0; // In seconds (AudioSource / AudioModification time)
-        double endTime = 0.0;   // In seconds (AudioSource / AudioModification time)
+        double startTime = 0.0;       // Original AudioSource start time (seconds)
+        double endTime = 0.0;         // Original AudioSource end time (seconds)
+        double editedStartTime = 0.0; // Edited start time in source-time domain (seconds)
+        double editedEndTime = 0.0;   // Edited end time in source-time domain (seconds)
         int originalMidiNote = 0;
         int targetMidiNote = 0;
         float targetCentsOffset = 0.0f; // Fine pitch offset in cents (-50 to +50)
         
         // Detailed pitch tracking (Hz) sampled at fixed intervals inside the note
         std::vector<float> pitchCurve;
+    };
+
+    enum class TimingEditMode
+    {
+        Move,
+        StretchLeft,
+        StretchRight
     };
 
     /** Performs pitch analysis on the clip's audio source. */
@@ -147,11 +157,25 @@ public:
     /** Returns a thread-safe snapshot of the region's notes. */
     std::vector<Note> getNotesCopy() const;
 
-    /** Splits a note manually at splitTimeSeconds under lock. Returns true if split succeeded. */
-    bool splitNoteAtTime (size_t noteIndex, double splitTimeSeconds);
+    /** Splits a note manually at splitEditedTime under lock. Returns true if split succeeded. */
+    bool splitNoteAtTime (size_t noteIndex, double splitEditedTime);
 
-    /** Merges a note with an adjacent neighbor based on clickedSourceTime. Returns true if merged. */
-    bool mergeNoteWithAdjacent (size_t noteIndex, double clickedSourceTime);
+    /** Merges a note with an adjacent neighbor based on clickedEditedTime. Returns true if merged. */
+    bool mergeNoteWithAdjacent (size_t noteIndex, double clickedEditedTime);
+
+    /** Updates a note's edited timing safely with stretch/non-overlap/legato-coupling guards. */
+    bool setNoteTiming (size_t noteIndex,
+                        TimingEditMode mode,
+                        double targetStartOrEdge,
+                        double targetEndOrUnused,
+                        bool coupleLeftLegato,
+                        bool coupleRightLegato);
+
+    /** Resets a note's timing back to original startTime/endTime safely against neighbors. */
+    bool resetNoteTiming (size_t noteIndex);
+
+    /** Resets a note's pitch and cents back to originalMidiNote. */
+    bool resetNotePitch (size_t noteIndex, int& outOriginalMidi);
 
     /** Converts DAW playback timeline time (seconds) to AudioSource/Modification time (seconds). */
     double playbackToSourceTime (double playbackTime) const noexcept;
@@ -162,16 +186,18 @@ public:
     /** Returns the maximum timeline extent (in seconds) of the region's audio/notes. */
     double getMaxTimelineSeconds() const noexcept;
 
-    /** Computes pitch shifts (in semitones) for an entire block under one non-blocking try-lock. */
-    bool computePitchShiftsForBlock (double startSourceTime,
-                                     double sourceTimeStepPerSample,
-                                     int numSamples,
-                                     float correctionAmount,
-                                     float* outShifts,
-                                     float& lastValidShift) const noexcept;
+    /** Computes warped original source times and pitch shifts for an entire block under one non-blocking try-lock. */
+    bool computeWarpAndPitchForBlock (double startEditedSourceTime,
+                                      double editedTimeStepPerSample,
+                                      int numSamples,
+                                      float correctionAmount,
+                                      double* outOriginalSourceTimes,
+                                      float* outShifts,
+                                      double& lastValidWarpOffset,
+                                      float& lastValidShift) const noexcept;
 
-    /** Computes the required pitch shift (in semitones) at a given source time (seconds). */
-    float getPitchShiftSemitones (double timeInSeconds, float correctionAmount = 0.50f) const;
+    /** Computes the required pitch shift (in semitones) at a given edited source time (seconds). */
+    float getPitchShiftSemitones (double editedTimeInSeconds, float correctionAmount = 0.50f) const;
 
     /** Returns the spin lock protecting `notes`. */
     juce::SpinLock& getNotesLock() const noexcept { return notesLock; }
@@ -179,7 +205,18 @@ public:
     std::vector<Note> notes;
 
 private:
+    struct WarpAnchor
+    {
+        double editedTime = 0.0;
+        double origTime = 0.0;
+    };
+
+    void rebuildWarpMapLocked();
+    double mapEditedToOriginalTimeLocked (double editedTime) const noexcept;
+
     mutable juce::SpinLock notesLock;
+    std::vector<WarpAnchor> warpAnchors;
+    bool hasTimingEdits { false };
     std::atomic<uint64_t> notesVersion { 0 };
     std::atomic<bool> analysisCompleted { false };
     std::atomic<bool> abortAnalysis { false };
@@ -192,8 +229,8 @@ private:
 //==============================================================================
 /**
     ARA Playback Renderer processes audio clips during DAW playback.
-    It maintains long-lived buffered audio source readers off the audio thread,
-    reads audio with lookahead priming, applies WSOLA pitch shifting, and writes to output.
+    Maintains persistent buffered readers off the audio thread and runs the
+    single-pass AraTimePitchEngine for zero-latency pitch + timing + resampling.
 */
 class PitchTunePluginPlaybackRenderer : public juce::ARAPlaybackRenderer,
                                         private juce::AsyncUpdater
@@ -226,25 +263,26 @@ private:
     void rebuildReaders();
 
     double currentSampleRate { 44100.0 };
+    double lastPreparedSourceRate { 0.0 };
     int currentSamplesPerBlock { 512 };
     int preparedNumChannels { 2 };
     bool useBufferedReaders { true };
     bool isPreparedFlag { false };
 
-    float smoothedShiftSemitones { 0.0f };
+    double lastValidWarpOffset { 0.0 };
     float lastValidTargetShift { 0.0f };
     int64_t lastNextBlockSample { -1 };
     bool wasPlaying { false };
-    bool needsReprime { true };
+    bool needsResync { true };
     int fadeInSamplesRemaining { 0 };
     int fadeInTotalSamples { 192 };
     PitchTunePluginPlaybackRegion* lastActiveRegion { nullptr };
     
-    // Audio processing tools per channel
-    std::vector<std::unique_ptr<PitchShifter>> shifters;
-    juce::AudioBuffer<float> tempProcessingBuffer;
-    juce::AudioBuffer<float> resampleScratchBuffer;
-    juce::AudioBuffer<float> primeBuffer;
+    // Single-pass integrated pitch + time-warp engine and preallocated scratch buffers
+    AraTimePitchEngine timePitchEngine;
+    juce::AudioBuffer<float> sourceWindowBuffer;
+    std::vector<double> warpedSourceTimeBuffer;
+    std::vector<double> warpedSourceSampleBuffer;
     std::vector<float> shiftScratchBuffer;
 
     // Persistent source readers managed off the real-time audio thread
@@ -326,6 +364,13 @@ public:
     void setPlayheadTimeSeconds (double t) noexcept { playheadTimeSeconds.store (t, std::memory_order_relaxed); }
     double getPlayheadTimeSeconds() const noexcept { return playheadTimeSeconds.load (std::memory_order_relaxed); }
 
+    /** Updates / retrieves DAW musical tempo & grid alignment for the piano roll beat grid. */
+    void updateHostMusicalInfo (const juce::AudioPlayHead::PositionInfo& pos, double fallbackSampleRate) noexcept;
+    double getHostBpm() const noexcept { return hostBpm.load (std::memory_order_relaxed); }
+    int getHostTimeSigNumerator() const noexcept { return hostTimeSigNumerator.load (std::memory_order_relaxed); }
+    int getHostTimeSigDenominator() const noexcept { return hostTimeSigDenominator.load (std::memory_order_relaxed); }
+    double getHostGridOriginSeconds() const noexcept { return hostGridOriginSeconds.load (std::memory_order_relaxed); }
+
     /** Stores / retrieves intra-note pitch centering strength (0.0 to 1.0). */
     void setPitchCorrectionAmount (float amount) noexcept { pitchCorrectionAmount.store (std::clamp (amount, 0.0f, 1.0f), std::memory_order_relaxed); }
     float getPitchCorrectionAmount() const noexcept { return pitchCorrectionAmount.load (std::memory_order_relaxed); }
@@ -360,6 +405,10 @@ private:
     std::map<std::string, std::vector<PitchTunePluginPlaybackRegion::Note>> archivedSourceNotes;
     std::map<std::string, std::string> modToSourceId;
     std::atomic<double> playheadTimeSeconds { 0.0 };
+    std::atomic<double> hostBpm { 120.0 };
+    std::atomic<int> hostTimeSigNumerator { 4 };
+    std::atomic<int> hostTimeSigDenominator { 4 };
+    std::atomic<double> hostGridOriginSeconds { 0.0 };
     std::atomic<float> pitchCorrectionAmount { 0.50f };
     std::shared_ptr<std::atomic<bool>> controllerAlive { std::make_shared<std::atomic<bool>> (true) };
     
@@ -419,6 +468,7 @@ public:
     juce::RangedAudioParameter* getRetuneSpeedParameter() const { return retuneSpeedParam; }
     juce::RangedAudioParameter* getScaleParameter() const { return scaleParam; }
     juce::AudioParameterFloat* getCorrectionAmountParameter() const noexcept { return correctionAmountParam; }
+    juce::AudioParameterChoice* getSnapModeParameter() const noexcept { return snapModeParam; }
 
     // Frequency to musical note utility
     static juce::String getNoteNameFromFrequency (float freq);
@@ -428,8 +478,12 @@ public:
 
     PitchTunePluginDocumentController* getPitchDocumentController() const noexcept;
 
-    /** Fallback playhead position in seconds (when running outside ARA). */
+    /** Fallback playhead & musical grid info (when running outside ARA). */
     double getFallbackPlayheadSeconds() const noexcept { return fallbackPlayheadSeconds.load (std::memory_order_relaxed); }
+    double getFallbackBpm() const noexcept { return fallbackBpm.load (std::memory_order_relaxed); }
+    int getFallbackTimeSigNumerator() const noexcept { return fallbackTimeSigNumerator.load (std::memory_order_relaxed); }
+    int getFallbackTimeSigDenominator() const noexcept { return fallbackTimeSigDenominator.load (std::memory_order_relaxed); }
+    double getFallbackGridOriginSeconds() const noexcept { return fallbackGridOriginSeconds.load (std::memory_order_relaxed); }
 
     // Preview tone playback control stubs (handled by UI directly)
     void playPreviewNote (int) {}
@@ -443,11 +497,16 @@ private:
     float smoothedShiftSemitones { 0.0f };
     double currentSampleRate { 44100.0 };
     std::atomic<double> fallbackPlayheadSeconds { 0.0 };
+    std::atomic<double> fallbackBpm { 120.0 };
+    std::atomic<int> fallbackTimeSigNumerator { 4 };
+    std::atomic<int> fallbackTimeSigDenominator { 4 };
+    std::atomic<double> fallbackGridOriginSeconds { 0.0 };
 
     // Parameters
     juce::AudioParameterFloat* retuneSpeedParam { nullptr };
     juce::AudioParameterChoice* scaleParam { nullptr };
     juce::AudioParameterFloat* correctionAmountParam { nullptr };
+    juce::AudioParameterChoice* snapModeParam { nullptr };
 
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PitchTunePluginAudioProcessor)

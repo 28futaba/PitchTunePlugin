@@ -19,7 +19,11 @@
 namespace
 {
     constexpr int32_t kArchiveMagic   = 0x50545031; // "PTP1"
-    constexpr int32_t kArchiveVersion = 2;
+    constexpr int32_t kArchiveVersion = 3;
+
+    constexpr double kMinNoteDurationSec = 0.04;
+    constexpr double kMinStretchFactor   = 0.5;
+    constexpr double kMaxStretchFactor   = 2.0;
 
     void sanitizeAudioBuffer (juce::AudioBuffer<float>& buffer) noexcept
     {
@@ -52,27 +56,27 @@ namespace
         return median;
     }
 
-    float computeNoteShiftAtTime (const PitchTunePluginPlaybackRegion::Note& note,
-                                  double timeInSeconds,
-                                  float correctionAmount) noexcept
+    float computeNoteShiftAtEditedTime (const PitchTunePluginPlaybackRegion::Note& note,
+                                        double editedTimeInSeconds,
+                                        float correctionAmount) noexcept
     {
         const float manualShift = static_cast<float> (note.targetMidiNote - note.originalMidiNote)
                                   + (note.targetCentsOffset / 100.0f);
         const float clampedCorrection = std::clamp (correctionAmount, 0.0f, 1.0f);
 
-        const double noteDuration = note.endTime - note.startTime;
+        const double noteDuration = note.editedEndTime - note.editedStartTime;
         const double attackFade = std::min (0.045, std::max (0.0, noteDuration * 0.30));
         const double releaseFade = std::min (0.035, std::max (0.0, noteDuration * 0.25));
 
         float env = 1.0f;
-        if (attackFade > 1e-6 && (timeInSeconds - note.startTime) < attackFade)
+        if (attackFade > 1e-6 && (editedTimeInSeconds - note.editedStartTime) < attackFade)
         {
-            const double u = std::clamp ((timeInSeconds - note.startTime) / attackFade, 0.0, 1.0);
+            const double u = std::clamp ((editedTimeInSeconds - note.editedStartTime) / attackFade, 0.0, 1.0);
             env *= 0.5f * (1.0f - std::cos (juce::MathConstants<float>::pi * static_cast<float> (u)));
         }
-        if (releaseFade > 1e-6 && (note.endTime - timeInSeconds) < releaseFade)
+        if (releaseFade > 1e-6 && (note.editedEndTime - editedTimeInSeconds) < releaseFade)
         {
-            const double u = std::clamp ((note.endTime - timeInSeconds) / releaseFade, 0.0, 1.0);
+            const double u = std::clamp ((note.editedEndTime - editedTimeInSeconds) / releaseFade, 0.0, 1.0);
             env *= 0.5f * (1.0f - std::cos (juce::MathConstants<float>::pi * static_cast<float> (u)));
         }
 
@@ -96,7 +100,7 @@ namespace
         }
         else
         {
-            const double normPos = std::clamp ((timeInSeconds - note.startTime) / noteDuration, 0.0, 1.0);
+            const double normPos = std::clamp ((editedTimeInSeconds - note.editedStartTime) / noteDuration, 0.0, 1.0);
             const double floatIdx = normPos * static_cast<double> (note.pitchCurve.size() - 1);
             const size_t idx0 = static_cast<size_t> (std::floor (floatIdx));
             const size_t idx1 = std::min (idx0 + 1, note.pitchCurve.size() - 1);
@@ -131,6 +135,54 @@ namespace
 
         const float fallbackOut = manualShift * env;
         return std::isfinite (fallbackOut) ? fallbackOut : 0.0f;
+    }
+
+    void extractHostMusicalInfo (const juce::AudioPlayHead::PositionInfo& pos,
+                                 double fallbackSampleRate,
+                                 std::atomic<double>& bpmOut,
+                                 std::atomic<int>& tsNumOut,
+                                 std::atomic<int>& tsDenomOut,
+                                 std::atomic<double>& gridOriginOut) noexcept
+    {
+        double bpm = bpmOut.load (std::memory_order_relaxed);
+        if (auto hostBpmOpt = pos.getBpm())
+        {
+            if (std::isfinite (*hostBpmOpt) && *hostBpmOpt >= 20.0 && *hostBpmOpt <= 400.0)
+            {
+                bpm = *hostBpmOpt;
+                bpmOut.store (bpm, std::memory_order_relaxed);
+            }
+        }
+
+        if (auto tsOpt = pos.getTimeSignature())
+        {
+            if (tsOpt->numerator > 0 && tsOpt->numerator <= 32
+                && tsOpt->denominator > 0 && tsOpt->denominator <= 32)
+            {
+                tsNumOut.store (tsOpt->numerator, std::memory_order_relaxed);
+                tsDenomOut.store (tsOpt->denominator, std::memory_order_relaxed);
+            }
+        }
+
+        if (auto ppqOpt = pos.getPpqPosition())
+        {
+            if (std::isfinite (*ppqOpt) && bpm >= 20.0)
+            {
+                double timeSec = -1.0;
+                if (auto tOpt = pos.getTimeInSeconds())
+                    timeSec = *tOpt;
+                else if (auto sOpt = pos.getTimeInSamples(); sOpt && fallbackSampleRate > 0.0)
+                    timeSec = static_cast<double> (*sOpt) / fallbackSampleRate;
+
+                if (timeSec >= 0.0 && std::isfinite (timeSec))
+                {
+                    const double quarterSec = 60.0 / bpm;
+                    const double origin = timeSec - (*ppqOpt * quarterSec);
+                    if (std::isfinite (origin) && std::abs (origin) < 3600.0)
+                        gridOriginOut.store (origin, std::memory_order_relaxed);
+                }
+            }
+        }
     }
 }
 
@@ -170,14 +222,149 @@ PitchTunePluginPlaybackRegion::~PitchTunePluginPlaybackRegion()
     }
 }
 
+void PitchTunePluginPlaybackRegion::rebuildWarpMapLocked()
+{
+    warpAnchors.clear();
+    hasTimingEdits = false;
+
+    for (const auto& n : notes)
+    {
+        if (std::abs (n.editedStartTime - n.startTime) > 1e-4
+            || std::abs (n.editedEndTime - n.endTime) > 1e-4)
+        {
+            hasTimingEdits = true;
+            break;
+        }
+    }
+
+    if (! hasTimingEdits || notes.empty())
+        return;
+
+    auto pushAnchor = [this] (double editedT, double origT)
+    {
+        if (! std::isfinite (editedT) || ! std::isfinite (origT))
+            return;
+
+        if (warpAnchors.empty())
+        {
+            warpAnchors.push_back ({ editedT, origT });
+            return;
+        }
+
+        auto& prev = warpAnchors.back();
+        if (editedT <= prev.editedTime + 1e-5)
+        {
+            prev.origTime = std::max (prev.origTime, origT);
+            return;
+        }
+
+        const double safeOrig = std::max (prev.origTime, origT);
+        warpAnchors.push_back ({ editedT, safeOrig });
+    };
+
+    pushAnchor (0.0, 0.0);
+
+    const double firstMin = std::min (notes.front().startTime, notes.front().editedStartTime);
+    if (firstMin > 0.6)
+        pushAnchor (firstMin - 0.35, firstMin - 0.35);
+
+    for (size_t i = 0; i < notes.size(); ++i)
+    {
+        const auto& n = notes[i];
+
+        if (i > 0)
+        {
+            const auto& prevN = notes[i - 1];
+            const double origGap = n.startTime - prevN.endTime;
+            const double editGap = n.editedStartTime - prevN.editedEndTime;
+
+            if (origGap > 1.0 && editGap > 1.0)
+            {
+                const double leftBuf = std::max (prevN.endTime, prevN.editedEndTime) + 0.35;
+                const double rightBuf = std::min (n.startTime, n.editedStartTime) - 0.35;
+
+                if (leftBuf > prevN.editedEndTime + 0.05 && leftBuf > prevN.endTime + 0.05
+                    && leftBuf < n.editedStartTime - 0.05 && leftBuf < n.startTime - 0.05)
+                {
+                    pushAnchor (leftBuf, leftBuf);
+                }
+
+                if (rightBuf > prevN.editedEndTime + 0.05 && rightBuf > prevN.endTime + 0.05
+                    && rightBuf < n.editedStartTime - 0.05 && rightBuf < n.startTime - 0.05
+                    && rightBuf > warpAnchors.back().editedTime + 0.05)
+                {
+                    pushAnchor (rightBuf, rightBuf);
+                }
+            }
+        }
+
+        pushAnchor (n.editedStartTime, n.startTime);
+        pushAnchor (n.editedEndTime, n.endTime);
+    }
+
+    const double tailBase = std::max (notes.back().endTime, notes.back().editedEndTime);
+    const double srcDur = (sourceSampleRate > 0.0 && sourceLengthSamples > 0)
+                              ? (static_cast<double> (sourceLengthSamples) / sourceSampleRate)
+                              : tailBase;
+    const double tailAnchor = tailBase + 0.40;
+    pushAnchor (tailAnchor, tailAnchor);
+    const double farTail = std::max (tailAnchor, srcDur) + 3600.0;
+    pushAnchor (farTail, farTail);
+}
+
+double PitchTunePluginPlaybackRegion::mapEditedToOriginalTimeLocked (double editedTime) const noexcept
+{
+    if (! hasTimingEdits || warpAnchors.size() < 2)
+        return editedTime;
+
+    if (editedTime <= warpAnchors.front().editedTime)
+        return warpAnchors.front().origTime + (editedTime - warpAnchors.front().editedTime);
+
+    if (editedTime >= warpAnchors.back().editedTime)
+        return warpAnchors.back().origTime + (editedTime - warpAnchors.back().editedTime);
+
+    auto it = std::upper_bound (warpAnchors.begin(), warpAnchors.end(), editedTime,
+                                [] (double t, const WarpAnchor& a) { return t < a.editedTime; });
+    if (it == warpAnchors.begin())
+        return warpAnchors.front().origTime;
+
+    const auto& a1 = *it;
+    const auto& a0 = *(it - 1);
+    const double denom = a1.editedTime - a0.editedTime;
+    if (denom <= 1e-9)
+        return a0.origTime;
+
+    const double frac = (editedTime - a0.editedTime) / denom;
+    return a0.origTime + frac * (a1.origTime - a0.origTime);
+}
+
 void PitchTunePluginPlaybackRegion::restoreNotes (const std::vector<Note>& restoredNotes)
 {
     std::vector<Note> sortedNotes = restoredNotes;
     std::sort (sortedNotes.begin(), sortedNotes.end(),
                [] (const Note& a, const Note& b) { return a.startTime < b.startTime; });
 
+    // Sanitize timing fields for backwards compatibility and strict monotonicity
+    for (size_t i = 0; i < sortedNotes.size(); ++i)
+    {
+        auto& n = sortedNotes[i];
+        if (! std::isfinite (n.editedStartTime) || ! std::isfinite (n.editedEndTime)
+            || n.editedEndTime <= n.editedStartTime + 0.01)
+        {
+            n.editedStartTime = n.startTime;
+            n.editedEndTime = n.endTime;
+        }
+        if (i > 0 && n.editedStartTime < sortedNotes[i - 1].editedEndTime)
+        {
+            const double shift = sortedNotes[i - 1].editedEndTime - n.editedStartTime;
+            n.editedStartTime += shift;
+            n.editedEndTime += shift;
+        }
+    }
+
     const juce::SpinLock::ScopedLockType sl (notesLock);
     notes = std::move (sortedNotes);
+    rebuildWarpMapLocked();
     analysisCompleted.store (true);
     incrementNotesVersion();
 }
@@ -188,30 +375,37 @@ std::vector<PitchTunePluginPlaybackRegion::Note> PitchTunePluginPlaybackRegion::
     return notes;
 }
 
-bool PitchTunePluginPlaybackRegion::splitNoteAtTime (size_t noteIndex, double splitTimeSeconds)
+bool PitchTunePluginPlaybackRegion::splitNoteAtTime (size_t noteIndex, double splitEditedTime)
 {
     const juce::SpinLock::ScopedLockType sl (notesLock);
     if (noteIndex >= notes.size())
         return false;
 
     const Note origNote = notes[noteIndex];
-    if (splitTimeSeconds - origNote.startTime < 0.04 || origNote.endTime - splitTimeSeconds < 0.04)
+    if (splitEditedTime - origNote.editedStartTime < kMinNoteDurationSec
+        || origNote.editedEndTime - splitEditedTime < kMinNoteDurationSec)
         return false;
+
+    const double editedDuration = origNote.editedEndTime - origNote.editedStartTime;
+    const double ratio = (editedDuration > 1e-6)
+                             ? std::clamp ((splitEditedTime - origNote.editedStartTime) / editedDuration, 0.0, 1.0)
+                             : 0.5;
+    const double splitOrigTime = origNote.startTime + ratio * (origNote.endTime - origNote.startTime);
 
     Note leftNote;
     leftNote.startTime = origNote.startTime;
-    leftNote.endTime = splitTimeSeconds;
+    leftNote.endTime = splitOrigTime;
+    leftNote.editedStartTime = origNote.editedStartTime;
+    leftNote.editedEndTime = splitEditedTime;
 
     Note rightNote;
-    rightNote.startTime = splitTimeSeconds;
+    rightNote.startTime = splitOrigTime;
     rightNote.endTime = origNote.endTime;
+    rightNote.editedStartTime = splitEditedTime;
+    rightNote.editedEndTime = origNote.editedEndTime;
 
     if (! origNote.pitchCurve.empty())
     {
-        const double totalDuration = origNote.endTime - origNote.startTime;
-        const double ratio = (totalDuration > 1e-6)
-                                 ? std::clamp ((splitTimeSeconds - origNote.startTime) / totalDuration, 0.0, 1.0)
-                                 : 0.5;
         const size_t splitIdx = std::clamp<size_t> (
             static_cast<size_t> (std::llround (ratio * static_cast<double> (origNote.pitchCurve.size()))),
             size_t { 0 },
@@ -266,11 +460,12 @@ bool PitchTunePluginPlaybackRegion::splitNoteAtTime (size_t noteIndex, double sp
 
     notes[noteIndex] = std::move (leftNote);
     notes.insert (notes.begin() + static_cast<std::ptrdiff_t> (noteIndex + 1), std::move (rightNote));
+    rebuildWarpMapLocked();
     incrementNotesVersion();
     return true;
 }
 
-bool PitchTunePluginPlaybackRegion::mergeNoteWithAdjacent (size_t noteIndex, double clickedSourceTime)
+bool PitchTunePluginPlaybackRegion::mergeNoteWithAdjacent (size_t noteIndex, double clickedEditedTime)
 {
     const juce::SpinLock::ScopedLockType sl (notesLock);
     if (noteIndex >= notes.size() || notes.size() < 2)
@@ -281,10 +476,10 @@ bool PitchTunePluginPlaybackRegion::mergeNoteWithAdjacent (size_t noteIndex, dou
     if (! hasPrev && ! hasNext)
         return false;
 
-    const double prevGap = hasPrev ? (notes[noteIndex].startTime - notes[noteIndex - 1].endTime) : 1e9;
-    const double nextGap = hasNext ? (notes[noteIndex + 1].startTime - notes[noteIndex].endTime) : 1e9;
-    const double distLeft = std::abs (clickedSourceTime - notes[noteIndex].startTime);
-    const double distRight = std::abs (notes[noteIndex].endTime - clickedSourceTime);
+    const double prevGap = hasPrev ? (notes[noteIndex].editedStartTime - notes[noteIndex - 1].editedEndTime) : 1e9;
+    const double nextGap = hasNext ? (notes[noteIndex + 1].editedStartTime - notes[noteIndex].editedEndTime) : 1e9;
+    const double distLeft = std::abs (clickedEditedTime - notes[noteIndex].editedStartTime);
+    const double distRight = std::abs (notes[noteIndex].editedEndTime - clickedEditedTime);
 
     size_t neighborIndex = noteIndex;
     if (hasPrev && hasNext)
@@ -308,6 +503,8 @@ bool PitchTunePluginPlaybackRegion::mergeNoteWithAdjacent (size_t noteIndex, dou
     Note merged;
     merged.startTime = notes[firstIdx].startTime;
     merged.endTime = notes[secondIdx].endTime;
+    merged.editedStartTime = notes[firstIdx].editedStartTime;
+    merged.editedEndTime = notes[secondIdx].editedEndTime;
     merged.originalMidiNote = clickedCopy.originalMidiNote;
     merged.targetMidiNote = clickedCopy.targetMidiNote;
     merged.targetCentsOffset = clickedCopy.targetCentsOffset;
@@ -318,6 +515,254 @@ bool PitchTunePluginPlaybackRegion::mergeNoteWithAdjacent (size_t noteIndex, dou
 
     notes[firstIdx] = std::move (merged);
     notes.erase (notes.begin() + static_cast<std::ptrdiff_t> (secondIdx));
+    rebuildWarpMapLocked();
+    incrementNotesVersion();
+    return true;
+}
+
+bool PitchTunePluginPlaybackRegion::setNoteTiming (size_t noteIndex,
+                                                   TimingEditMode mode,
+                                                   double targetStartOrEdge,
+                                                   double targetEndOrUnused,
+                                                   bool coupleLeftLegato,
+                                                   bool coupleRightLegato)
+{
+    juce::ignoreUnused (targetEndOrUnused);
+
+    if (! std::isfinite (targetStartOrEdge))
+        return false;
+
+    const juce::SpinLock::ScopedLockType sl (notesLock);
+    if (noteIndex >= notes.size())
+        return false;
+
+    auto& note = notes[noteIndex];
+    const double origDur = std::max (0.01, note.endTime - note.startTime);
+    const double minDur = std::max (kMinNoteDurationSec, origDur * kMinStretchFactor);
+    const double maxDur = std::max (minDur, origDur * kMaxStretchFactor);
+
+    const bool hasPrev = (noteIndex > 0);
+    const bool hasNext = (noteIndex + 1 < notes.size());
+    const bool leftCoupled = hasPrev && coupleLeftLegato
+                             && ((note.startTime - notes[noteIndex - 1].endTime) < 0.005);
+    const bool rightCoupled = hasNext && coupleRightLegato
+                              && ((notes[noteIndex + 1].startTime - note.endTime) < 0.005);
+
+    double newStart = note.editedStartTime;
+    double newEnd = note.editedEndTime;
+
+    if (mode == TimingEditMode::Move)
+    {
+        const double fixedDur = std::max (kMinNoteDurationSec, note.editedEndTime - note.editedStartTime);
+        double loStart = 0.0;
+        double hiStart = 1e9;
+
+        if (hasPrev)
+        {
+            const auto& prev = notes[noteIndex - 1];
+            if (leftCoupled)
+            {
+                const double prevOrigDur = std::max (0.01, prev.endTime - prev.startTime);
+                const double prevMinDur = std::max (kMinNoteDurationSec, prevOrigDur * kMinStretchFactor);
+                const double prevMaxDur = std::max (prevMinDur, prevOrigDur * kMaxStretchFactor);
+                loStart = std::max (loStart, prev.editedStartTime + prevMinDur);
+                hiStart = std::min (hiStart, prev.editedStartTime + prevMaxDur);
+            }
+            else
+            {
+                const double origGap = note.startTime - prev.endTime;
+                const double minGap = (origGap > 0.002) ? std::min (0.015, origGap * 0.25) : 0.0;
+                loStart = std::max (loStart, prev.editedEndTime + minGap);
+            }
+        }
+
+        if (hasNext)
+        {
+            const auto& next = notes[noteIndex + 1];
+            if (rightCoupled)
+            {
+                const double nextOrigDur = std::max (0.01, next.endTime - next.startTime);
+                const double nextMinDur = std::max (kMinNoteDurationSec, nextOrigDur * kMinStretchFactor);
+                const double nextMaxDur = std::max (nextMinDur, nextOrigDur * kMaxStretchFactor);
+                loStart = std::max (loStart, (next.editedEndTime - nextMaxDur) - fixedDur);
+                hiStart = std::min (hiStart, (next.editedEndTime - nextMinDur) - fixedDur);
+            }
+            else
+            {
+                const double origGap = next.startTime - note.endTime;
+                const double minGap = (origGap > 0.002) ? std::min (0.015, origGap * 0.25) : 0.0;
+                hiStart = std::min (hiStart, (next.editedStartTime - minGap) - fixedDur);
+            }
+        }
+
+        if (hiStart < loStart)
+            return false;
+
+        newStart = std::clamp (targetStartOrEdge, loStart, hiStart);
+        newEnd = newStart + fixedDur;
+    }
+    else if (mode == TimingEditMode::StretchLeft)
+    {
+        const double fixedEnd = note.editedEndTime;
+        double loStart = std::max (0.0, fixedEnd - maxDur);
+        double hiStart = fixedEnd - minDur;
+
+        if (hasPrev)
+        {
+            const auto& prev = notes[noteIndex - 1];
+            if (leftCoupled)
+            {
+                const double prevOrigDur = std::max (0.01, prev.endTime - prev.startTime);
+                const double prevMinDur = std::max (kMinNoteDurationSec, prevOrigDur * kMinStretchFactor);
+                const double prevMaxDur = std::max (prevMinDur, prevOrigDur * kMaxStretchFactor);
+                loStart = std::max (loStart, prev.editedStartTime + prevMinDur);
+                hiStart = std::min (hiStart, prev.editedStartTime + prevMaxDur);
+            }
+            else
+            {
+                const double origGap = note.startTime - prev.endTime;
+                const double minGap = (origGap > 0.002) ? std::min (0.015, origGap * 0.25) : 0.0;
+                loStart = std::max (loStart, prev.editedEndTime + minGap);
+            }
+        }
+
+        if (hiStart < loStart)
+            return false;
+
+        newStart = std::clamp (targetStartOrEdge, loStart, hiStart);
+        newEnd = fixedEnd;
+    }
+    else // StretchRight
+    {
+        const double fixedStart = note.editedStartTime;
+        double loEnd = fixedStart + minDur;
+        double hiEnd = fixedStart + maxDur;
+
+        if (hasNext)
+        {
+            const auto& next = notes[noteIndex + 1];
+            if (rightCoupled)
+            {
+                const double nextOrigDur = std::max (0.01, next.endTime - next.startTime);
+                const double nextMinDur = std::max (kMinNoteDurationSec, nextOrigDur * kMinStretchFactor);
+                const double nextMaxDur = std::max (nextMinDur, nextOrigDur * kMaxStretchFactor);
+                loEnd = std::max (loEnd, next.editedEndTime - nextMaxDur);
+                hiEnd = std::min (hiEnd, next.editedEndTime - nextMinDur);
+            }
+            else
+            {
+                const double origGap = next.startTime - note.endTime;
+                const double minGap = (origGap > 0.002) ? std::min (0.015, origGap * 0.25) : 0.0;
+                hiEnd = std::min (hiEnd, next.editedStartTime - minGap);
+            }
+        }
+
+        if (hiEnd < loEnd)
+            return false;
+
+        newStart = fixedStart;
+        newEnd = std::clamp (targetStartOrEdge, loEnd, hiEnd);
+    }
+
+    const bool changed = (std::abs (newStart - note.editedStartTime) > 1e-5
+                          || std::abs (newEnd - note.editedEndTime) > 1e-5);
+    if (! changed)
+        return false;
+
+    note.editedStartTime = newStart;
+    note.editedEndTime = newEnd;
+
+    if (leftCoupled && (mode == TimingEditMode::Move || mode == TimingEditMode::StretchLeft))
+        notes[noteIndex - 1].editedEndTime = newStart;
+
+    if (rightCoupled && (mode == TimingEditMode::Move || mode == TimingEditMode::StretchRight))
+        notes[noteIndex + 1].editedStartTime = newEnd;
+
+    rebuildWarpMapLocked();
+    incrementNotesVersion();
+    return true;
+}
+
+bool PitchTunePluginPlaybackRegion::resetNoteTiming (size_t noteIndex)
+{
+    const juce::SpinLock::ScopedLockType sl (notesLock);
+    if (noteIndex >= notes.size())
+        return false;
+
+    auto& note = notes[noteIndex];
+    double targetStart = note.startTime;
+    double targetEnd = note.endTime;
+
+    bool syncLeftNeighbor = false;
+    bool syncRightNeighbor = false;
+
+    if (noteIndex > 0)
+    {
+        const auto& prev = notes[noteIndex - 1];
+        const double origGap = note.startTime - prev.endTime;
+        const bool wasCoupled = (origGap < 0.005) && (std::abs (note.editedStartTime - prev.editedEndTime) < 0.005);
+        if (wasCoupled && targetStart >= prev.editedStartTime + kMinNoteDurationSec)
+        {
+            syncLeftNeighbor = true;
+        }
+        else
+        {
+            const double minGap = (origGap > 0.002) ? std::min (0.015, origGap * 0.25) : 0.0;
+            targetStart = std::max (targetStart, prev.editedEndTime + minGap);
+        }
+    }
+
+    if (noteIndex + 1 < notes.size())
+    {
+        const auto& next = notes[noteIndex + 1];
+        const double origGap = next.startTime - note.endTime;
+        const bool wasCoupled = (origGap < 0.005) && (std::abs (next.editedStartTime - note.editedEndTime) < 0.005);
+        if (wasCoupled && targetEnd <= next.editedEndTime - kMinNoteDurationSec)
+        {
+            syncRightNeighbor = true;
+        }
+        else
+        {
+            const double minGap = (origGap > 0.002) ? std::min (0.015, origGap * 0.25) : 0.0;
+            targetEnd = std::min (targetEnd, next.editedStartTime - minGap);
+        }
+    }
+
+    if (targetEnd < targetStart + kMinNoteDurationSec)
+        return false;
+
+    const bool changed = (std::abs (note.editedStartTime - targetStart) > 1e-5
+                          || std::abs (note.editedEndTime - targetEnd) > 1e-5);
+    if (! changed)
+        return false;
+
+    note.editedStartTime = targetStart;
+    note.editedEndTime = targetEnd;
+
+    if (syncLeftNeighbor)
+        notes[noteIndex - 1].editedEndTime = targetStart;
+    if (syncRightNeighbor)
+        notes[noteIndex + 1].editedStartTime = targetEnd;
+
+    rebuildWarpMapLocked();
+    incrementNotesVersion();
+    return true;
+}
+
+bool PitchTunePluginPlaybackRegion::resetNotePitch (size_t noteIndex, int& outOriginalMidi)
+{
+    const juce::SpinLock::ScopedLockType sl (notesLock);
+    if (noteIndex >= notes.size())
+        return false;
+
+    auto& note = notes[noteIndex];
+    outOriginalMidi = note.originalMidiNote;
+
+    if (note.targetMidiNote == note.originalMidiNote && std::abs (note.targetCentsOffset) < 0.5f)
+        return false;
+
+    note.targetMidiNote = note.originalMidiNote;
+    note.targetCentsOffset = 0.0f;
     incrementNotesVersion();
     return true;
 }
@@ -360,10 +805,10 @@ double PitchTunePluginPlaybackRegion::getMaxTimelineSeconds() const noexcept
     {
         for (const auto& note : notes)
         {
-            if (hasValidModRange && (note.endTime <= modStart || note.startTime >= modEnd))
+            if (hasValidModRange && (note.editedEndTime <= modStart || note.editedStartTime >= modEnd))
                 continue;
 
-            const double visEndSrc = hasValidModRange ? std::min (note.endTime, modEnd) : note.endTime;
+            const double visEndSrc = hasValidModRange ? std::min (note.editedEndTime, modEnd) : note.editedEndTime;
             maxSec = std::max (maxSec, sourceToPlaybackTime (visEndSrc));
         }
     }
@@ -512,9 +957,13 @@ void PitchTunePluginPlaybackRegion::analyzeAudio()
         const float medianNoteMidi = computeMedianValue (interiorScratch);
         const int midiNote = static_cast<int> (std::round (medianNoteMidi));
 
+        const double clampedEnd = std::max (startT, std::min (totalSourceSec, endT));
+
         Note newNote;
         newNote.startTime = startT;
-        newNote.endTime = std::max (startT, std::min (totalSourceSec, endT));
+        newNote.endTime = clampedEnd;
+        newNote.editedStartTime = startT;
+        newNote.editedEndTime = clampedEnd;
         newNote.originalMidiNote = midiNote;
         newNote.targetMidiNote = midiNote; // Default: no pitch change
         newNote.targetCentsOffset = 0.0f;
@@ -649,24 +1098,32 @@ void PitchTunePluginPlaybackRegion::analyzeAudio()
     if (! analysisCompleted.load())
     {
         notes = std::move (detectedNotes);
+        rebuildWarpMapLocked();
         analysisCompleted.store (true);
         incrementNotesVersion();
     }
 }
 
-bool PitchTunePluginPlaybackRegion::computePitchShiftsForBlock (double startSourceTime,
-                                                                 double sourceTimeStepPerSample,
-                                                                 int numSamples,
-                                                                 float correctionAmount,
-                                                                 float* outShifts,
-                                                                 float& lastValidShift) const noexcept
+bool PitchTunePluginPlaybackRegion::computeWarpAndPitchForBlock (double startEditedSourceTime,
+                                                                  double editedTimeStepPerSample,
+                                                                  int numSamples,
+                                                                  float correctionAmount,
+                                                                  double* outOriginalSourceTimes,
+                                                                  float* outShifts,
+                                                                  double& lastValidWarpOffset,
+                                                                  float& lastValidShift) const noexcept
 {
-    if (outShifts == nullptr || numSamples <= 0)
+    if (outOriginalSourceTimes == nullptr || outShifts == nullptr || numSamples <= 0)
         return false;
 
     if (! analysisCompleted.load())
     {
-        std::fill_n (outShifts, numSamples, 0.0f);
+        for (int s = 0; s < numSamples; ++s)
+        {
+            outOriginalSourceTimes[s] = startEditedSourceTime + static_cast<double> (s) * editedTimeStepPerSample;
+            outShifts[s] = 0.0f;
+        }
+        lastValidWarpOffset = 0.0;
         lastValidShift = 0.0f;
         return true;
     }
@@ -674,38 +1131,52 @@ bool PitchTunePluginPlaybackRegion::computePitchShiftsForBlock (double startSour
     const juce::SpinLock::ScopedTryLockType stl (notesLock);
     if (! stl.isLocked())
     {
-        std::fill_n (outShifts, numSamples, std::isfinite (lastValidShift) ? lastValidShift : 0.0f);
+        const double safeOffset = std::isfinite (lastValidWarpOffset) ? lastValidWarpOffset : 0.0;
+        const float safeShift = std::isfinite (lastValidShift) ? lastValidShift : 0.0f;
+        for (int s = 0; s < numSamples; ++s)
+        {
+            outOriginalSourceTimes[s] = startEditedSourceTime + static_cast<double> (s) * editedTimeStepPerSample + safeOffset;
+            outShifts[s] = safeShift;
+        }
         return false;
     }
 
     if (notes.empty())
     {
-        std::fill_n (outShifts, numSamples, 0.0f);
+        for (int s = 0; s < numSamples; ++s)
+        {
+            outOriginalSourceTimes[s] = startEditedSourceTime + static_cast<double> (s) * editedTimeStepPerSample;
+            outShifts[s] = 0.0f;
+        }
+        lastValidWarpOffset = 0.0;
         lastValidShift = 0.0f;
         return true;
     }
 
     size_t noteIdx = 0;
-    if (sourceTimeStepPerSample >= 0.0)
+    if (editedTimeStepPerSample >= 0.0)
     {
-        auto it = std::lower_bound (notes.begin(), notes.end(), startSourceTime,
-                                    [] (const Note& n, double t) { return n.endTime < t; });
+        auto it = std::lower_bound (notes.begin(), notes.end(), startEditedSourceTime,
+                                    [] (const Note& n, double t) { return n.editedEndTime < t; });
         noteIdx = static_cast<size_t> (std::distance (notes.begin(), it));
     }
 
     for (int s = 0; s < numSamples; ++s)
     {
-        const double t = startSourceTime + static_cast<double> (s) * sourceTimeStepPerSample;
+        const double tEdit = startEditedSourceTime + static_cast<double> (s) * editedTimeStepPerSample;
+        const double tOrig = mapEditedToOriginalTimeLocked (tEdit);
+        outOriginalSourceTimes[s] = tOrig;
+        lastValidWarpOffset = tOrig - tEdit;
 
-        if (sourceTimeStepPerSample >= 0.0)
+        if (editedTimeStepPerSample >= 0.0)
         {
-            while (noteIdx < notes.size() && notes[noteIdx].endTime < t)
+            while (noteIdx < notes.size() && notes[noteIdx].editedEndTime < tEdit)
                 ++noteIdx;
         }
         else
         {
-            auto it = std::lower_bound (notes.begin(), notes.end(), t,
-                                        [] (const Note& n, double timeVal) { return n.endTime < timeVal; });
+            auto it = std::lower_bound (notes.begin(), notes.end(), tEdit,
+                                        [] (const Note& n, double timeVal) { return n.editedEndTime < timeVal; });
             noteIdx = static_cast<size_t> (std::distance (notes.begin(), it));
         }
 
@@ -713,8 +1184,8 @@ bool PitchTunePluginPlaybackRegion::computePitchShiftsForBlock (double startSour
         if (noteIdx < notes.size())
         {
             const auto& note = notes[noteIdx];
-            if (t >= note.startTime && t <= note.endTime)
-                shift = computeNoteShiftAtTime (note, t, correctionAmount);
+            if (tEdit >= note.editedStartTime && tEdit <= note.editedEndTime)
+                shift = computeNoteShiftAtEditedTime (note, tEdit, correctionAmount);
         }
 
         outShifts[s] = shift;
@@ -724,7 +1195,7 @@ bool PitchTunePluginPlaybackRegion::computePitchShiftsForBlock (double startSour
     return true;
 }
 
-float PitchTunePluginPlaybackRegion::getPitchShiftSemitones (double timeInSeconds, float correctionAmount) const
+float PitchTunePluginPlaybackRegion::getPitchShiftSemitones (double editedTimeInSeconds, float correctionAmount) const
 {
     if (! analysisCompleted.load())
         return 0.0f;
@@ -733,10 +1204,10 @@ float PitchTunePluginPlaybackRegion::getPitchShiftSemitones (double timeInSecond
     if (! stl.isLocked())
         return 0.0f;
 
-    auto it = std::lower_bound (notes.begin(), notes.end(), timeInSeconds,
-                                [] (const Note& n, double t) { return n.endTime < t; });
-    if (it != notes.end() && timeInSeconds >= it->startTime && timeInSeconds <= it->endTime)
-        return computeNoteShiftAtTime (*it, timeInSeconds, correctionAmount);
+    auto it = std::lower_bound (notes.begin(), notes.end(), editedTimeInSeconds,
+                                [] (const Note& n, double t) { return n.editedEndTime < t; });
+    if (it != notes.end() && editedTimeInSeconds >= it->editedStartTime && editedTimeInSeconds <= it->editedEndTime)
+        return computeNoteShiftAtEditedTime (*it, editedTimeInSeconds, correctionAmount);
 
     return 0.0f;
 }
@@ -841,33 +1312,30 @@ void PitchTunePluginPlaybackRenderer::prepareToPlay (double sampleRate, int maxi
     juce::ARARenderer::prepareToPlay (sampleRate, maximumSamplesPerBlock, numChannels, precision, alwaysNonRealtime);
 
     currentSampleRate = (sampleRate > 0.0) ? sampleRate : 44100.0;
+    lastPreparedSourceRate = 0.0;
     currentSamplesPerBlock = std::max (maximumSamplesPerBlock, 1);
     preparedNumChannels = std::max (numChannels, 2);
     useBufferedReaders = (alwaysNonRealtime == AlwaysNonRealtime::no);
     isPreparedFlag = true;
 
-    smoothedShiftSemitones = 0.0f;
+    lastValidWarpOffset = 0.0;
     lastValidTargetShift = 0.0f;
     lastNextBlockSample = -1;
     wasPlaying = false;
-    needsReprime = true;
+    needsResync = true;
     fadeInSamplesRemaining = 0;
     fadeInTotalSamples = std::max (32, static_cast<int> (std::round (currentSampleRate * 0.004)));
     lastActiveRegion = nullptr;
 
-    shifters.clear();
-    for (int i = 0; i < preparedNumChannels; ++i)
-    {
-        auto shifter = std::make_unique<PitchShifter>();
-        shifter->prepare (currentSampleRate, currentSamplesPerBlock);
-        shifters.push_back (std::move (shifter));
-    }
+    timePitchEngine.prepare (currentSampleRate, currentSampleRate);
+    timePitchEngine.invalidate();
 
-    const int latencySamples = (! shifters.empty() && shifters[0] != nullptr) ? shifters[0]->getLatencySamples() : 0;
-    tempProcessingBuffer.setSize (preparedNumChannels, std::max (currentSamplesPerBlock, 8192));
-    resampleScratchBuffer.setSize (preparedNumChannels, std::max (currentSamplesPerBlock * 4 + 64, 16384));
-    primeBuffer.setSize (preparedNumChannels, std::max (latencySamples + 64, 8192));
-    shiftScratchBuffer.assign (static_cast<size_t> (std::max (currentSamplesPerBlock, 8192)), 0.0f);
+    const int scratchSamples = std::max (currentSamplesPerBlock * 4 + static_cast<int> (std::ceil (0.35 * currentSampleRate)), 24576);
+    sourceWindowBuffer.setSize (preparedNumChannels, scratchSamples);
+    const size_t blockVecSize = static_cast<size_t> (std::max (currentSamplesPerBlock, 8192));
+    warpedSourceTimeBuffer.assign (blockVecSize, 0.0);
+    warpedSourceSampleBuffer.assign (blockVecSize, 0.0);
+    shiftScratchBuffer.assign (blockVecSize, 0.0f);
 
     rebuildReaders();
 }
@@ -883,15 +1351,17 @@ void PitchTunePluginPlaybackRenderer::releaseResources()
     }
     oldReaders.clear();
 
-    shifters.clear();
-    tempProcessingBuffer.setSize (0, 0);
-    resampleScratchBuffer.setSize (0, 0);
-    primeBuffer.setSize (0, 0);
+    timePitchEngine.invalidate();
+    sourceWindowBuffer.setSize (0, 0);
+    warpedSourceTimeBuffer.clear();
+    warpedSourceSampleBuffer.clear();
     shiftScratchBuffer.clear();
+    lastPreparedSourceRate = 0.0;
     lastNextBlockSample = -1;
     wasPlaying = false;
-    needsReprime = true;
+    needsResync = true;
     fadeInSamplesRemaining = 0;
+    lastValidWarpOffset = 0.0;
     lastValidTargetShift = 0.0f;
     lastActiveRegion = nullptr;
 }
@@ -918,6 +1388,8 @@ bool PitchTunePluginPlaybackRenderer::processBlock (juce::AudioBuffer<float>& bu
 
     const double safePlaybackRate = (currentSampleRate > 0.0) ? currentSampleRate : 44100.0;
 
+    customDoc->updateHostMusicalInfo (positionInfo, safePlaybackRate);
+
     if (auto timeSec = positionInfo.getTimeInSeconds())
         customDoc->setPlayheadTimeSeconds (*timeSec);
     else if (auto timeSamples = positionInfo.getTimeInSamples())
@@ -928,8 +1400,9 @@ bool PitchTunePluginPlaybackRenderer::processBlock (juce::AudioBuffer<float>& bu
         lastNextBlockSample = -1;
         wasPlaying = false;
         lastActiveRegion = nullptr;
-        needsReprime = true;
+        needsResync = true;
         fadeInSamplesRemaining = 0;
+        timePitchEngine.invalidate();
         return true;
     }
 
@@ -964,154 +1437,8 @@ bool PitchTunePluginPlaybackRenderer::processBlock (juce::AudioBuffer<float>& bu
 
     // ~18ms smoothing factor for natural vocal pitch transitions
     const float smoothCoeff = std::exp (-1.0f / static_cast<float> (std::max (1.0, 0.018 * safePlaybackRate)));
-
     const float correctionAmount = customDoc->getPitchCorrectionAmount();
-    const int latencySamples = (! shifters.empty() && shifters[0] != nullptr) ? shifters[0]->getLatencySamples() : 0;
-
     const int scratchChannels = std::max (numChannels, preparedNumChannels);
-    tempProcessingBuffer.setSize (scratchChannels, numSamples, false, false, true);
-    if (latencySamples > 0)
-        primeBuffer.setSize (scratchChannels, latencySamples, false, false, true);
-
-    auto readSourceWindow = [this, realtime, scratchChannels] (const PossiblyBufferedReader& bufferedReader,
-                                                               juce::AudioBuffer<float>& dest,
-                                                               int destStart,
-                                                               int count,
-                                                               double exactStartSourceSample,
-                                                               double srcRate,
-                                                               double pbRate) noexcept -> bool
-    {
-        dest.clear (destStart, count);
-        auto* reader = bufferedReader.get();
-        if (reader == nullptr || count <= 0 || reader->lengthInSamples <= 0)
-            return false;
-
-        bufferedReader.setReadTimeout (realtime == juce::AudioProcessor::Realtime::no ? 100 : 0);
-
-        // Fast path when source sample rate matches effective playback rate
-        if (std::abs (srcRate - pbRate) < 1.0)
-        {
-            const int64_t srcOffset = static_cast<int64_t> (std::llround (exactStartSourceSample));
-            if (srcOffset >= reader->lengthInSamples || srcOffset + count <= 0)
-                return true;
-
-            int localSkip = 0;
-            int64_t readerPos = srcOffset;
-            if (readerPos < 0)
-            {
-                localSkip = static_cast<int> (std::min<int64_t> (count, -readerPos));
-                readerPos = 0;
-            }
-
-            const int available = count - localSkip;
-            if (available <= 0 || readerPos >= reader->lengthInSamples)
-                return true;
-
-            const int readCount = static_cast<int> (std::min<int64_t> (available, reader->lengthInSamples - readerPos));
-            if (readCount <= 0)
-                return true;
-
-            const bool ok = reader->read (&dest, destStart + localSkip, readCount, readerPos, true, true);
-            if (! ok)
-            {
-                if (useBufferedReaders)
-                    sharedTimesliceThread->notify();
-                return false;
-            }
-
-            if (reader->numChannels == 1 && dest.getNumChannels() > 1)
-            {
-                for (int ch = 1; ch < dest.getNumChannels(); ++ch)
-                    dest.copyFrom (ch, destStart + localSkip, dest, 0, destStart + localSkip, readCount);
-            }
-
-            return true;
-        }
-
-        // Resampling path via Catmull-Rom cubic interpolation when source and playback sample rates differ
-        const double ratio = (pbRate > 0.0 && srcRate > 0.0) ? (srcRate / pbRate) : 1.0;
-        const double endSourceSample = exactStartSourceSample + static_cast<double> (count - 1) * ratio;
-
-        if (exactStartSourceSample >= static_cast<double> (reader->lengthInSamples) || endSourceSample < -2.0)
-            return true;
-
-        const int64_t minSample = std::min (static_cast<int64_t> (std::floor (exactStartSourceSample)),
-                                            static_cast<int64_t> (std::floor (endSourceSample))) - 1;
-        const int64_t maxSample = std::max (static_cast<int64_t> (std::ceil (exactStartSourceSample)),
-                                            static_cast<int64_t> (std::ceil (endSourceSample))) + 2;
-
-        const int64_t readStart = std::max<int64_t> (0, minSample);
-        const int64_t readEnd = std::min<int64_t> (reader->lengthInSamples, maxSample + 1);
-        const int readCount = static_cast<int> (std::max<int64_t> (0, readEnd - readStart));
-
-        if (readCount <= 0)
-            return true;
-
-        if (readCount > resampleScratchBuffer.getNumSamples())
-        {
-            if (realtime == juce::AudioProcessor::Realtime::no)
-                resampleScratchBuffer.setSize (scratchChannels, readCount, false, false, true);
-            else
-                return false;
-        }
-
-        const bool ok = reader->read (&resampleScratchBuffer, 0, readCount, readStart, true, true);
-        if (! ok)
-        {
-            if (useBufferedReaders)
-                sharedTimesliceThread->notify();
-            return false;
-        }
-
-        const int copyCh = std::min (static_cast<int> (reader->numChannels), dest.getNumChannels());
-        for (int ch = 0; ch < copyCh; ++ch)
-        {
-            const float* srcPtr = resampleScratchBuffer.getReadPointer (ch);
-            float* dstPtr = dest.getWritePointer (ch);
-
-            for (int j = 0; j < count; ++j)
-            {
-                const double sPos = exactStartSourceSample + static_cast<double> (j) * ratio;
-                if (sPos < 0.0 || sPos >= static_cast<double> (reader->lengthInSamples))
-                {
-                    dstPtr[destStart + j] = 0.0f;
-                    continue;
-                }
-
-                const int64_t i1 = static_cast<int64_t> (std::floor (sPos));
-                const float frac = static_cast<float> (sPos - static_cast<double> (i1));
-
-                auto sampleAt = [srcPtr, readStart, readCount] (int64_t absIdx) noexcept -> float
-                {
-                    const int64_t rel = absIdx - readStart;
-                    if (rel < 0 || rel >= readCount)
-                        return 0.0f;
-                    return srcPtr[rel];
-                };
-
-                const float y0 = sampleAt (i1 - 1);
-                const float y1 = sampleAt (i1);
-                const float y2 = sampleAt (i1 + 1);
-                const float y3 = sampleAt (i1 + 2);
-
-                const float a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
-                const float a1 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-                const float a2 = -0.5f * y0 + 0.5f * y2;
-                const float a3 = y1;
-
-                const float val = ((a0 * frac + a1) * frac + a2) * frac + a3;
-                dstPtr[destStart + j] = std::isfinite (val) ? val : 0.0f;
-            }
-        }
-
-        if (reader->numChannels == 1 && dest.getNumChannels() > 1)
-        {
-            for (int ch = 1; ch < dest.getNumChannels(); ++ch)
-                dest.copyFrom (ch, destStart, dest, 0, destStart, count);
-        }
-
-        return true;
-    };
 
     bool anyRegionOverlapped = false;
 
@@ -1152,163 +1479,162 @@ bool PitchTunePluginPlaybackRenderer::processBlock (juce::AudioBuffer<float>& bu
         const double sourceSampleRate = (source->getSampleRate() > 0.0) ? source->getSampleRate() : safePlaybackRate;
         const double playbackOverlapStart = blockStartTime + (static_cast<double> (startSample) * sampleDuration);
 
-        double sourceStartTime = region->getStartInAudioModificationTime() + (playbackOverlapStart - regionStart);
+        double editedSourceStartTime = region->getStartInAudioModificationTime() + (playbackOverlapStart - regionStart);
         double scale = 1.0;
         if (pitchRegion != nullptr)
         {
-            sourceStartTime = pitchRegion->playbackToSourceTime (playbackOverlapStart);
+            editedSourceStartTime = pitchRegion->playbackToSourceTime (playbackOverlapStart);
             const double pbDur = pitchRegion->getDurationInPlaybackTime();
             const double modDur = pitchRegion->getDurationInAudioModificationTime();
             if (pbDur > 1e-6 && modDur > 1e-6)
                 scale = modDur / pbDur;
         }
 
-        const double sourceTimeStepPerSample = scale * sampleDuration;
-        const double effectivePlaybackRate = (scale > 1e-6) ? (safePlaybackRate / scale) : safePlaybackRate;
-        const double exactSourceSample = sourceStartTime * sourceSampleRate;
+        const double editedTimeStepPerSample = scale * sampleDuration;
 
-        if (pitchRegion == nullptr || ! pitchRegion->isAnalysisCompleted())
+        if (static_cast<int> (warpedSourceTimeBuffer.size()) < overlapSamples)
         {
-            const bool ok = readSourceWindow (readerIt->second,
-                                              tempProcessingBuffer,
-                                              startSample,
-                                              overlapSamples,
-                                              exactSourceSample,
-                                              sourceSampleRate,
-                                              effectivePlaybackRate);
-            if (! ok)
-            {
-                needsReprime = true;
-                continue;
-            }
-
-            anyRegionOverlapped = true;
-            for (int ch = 0; ch < numChannels; ++ch)
-                buffer.addFrom (ch, startSample, tempProcessingBuffer, ch, startSample, overlapSamples);
-            continue;
+            warpedSourceTimeBuffer.resize (static_cast<size_t> (overlapSamples), 0.0);
+            warpedSourceSampleBuffer.resize (static_cast<size_t> (overlapSamples), 0.0);
+            shiftScratchBuffer.resize (static_cast<size_t> (overlapSamples), 0.0f);
         }
 
-        const bool mustPrime = transportDiscontinuity || (pitchRegion != lastActiveRegion) || (startSample > 0) || needsReprime;
-        if (mustPrime)
+        if (pitchRegion != nullptr && pitchRegion->isAnalysisCompleted())
         {
-            if (latencySamples > 0)
+            pitchRegion->computeWarpAndPitchForBlock (editedSourceStartTime,
+                                                      editedTimeStepPerSample,
+                                                      overlapSamples,
+                                                      correctionAmount,
+                                                      warpedSourceTimeBuffer.data(),
+                                                      shiftScratchBuffer.data(),
+                                                      lastValidWarpOffset,
+                                                      lastValidTargetShift);
+        }
+        else
+        {
+            for (int k = 0; k < overlapSamples; ++k)
             {
-                const bool primeOk = readSourceWindow (readerIt->second,
-                                                       primeBuffer,
-                                                       0,
-                                                       latencySamples,
-                                                       exactSourceSample,
-                                                       sourceSampleRate,
-                                                       effectivePlaybackRate);
-                if (! primeOk)
-                {
-                    needsReprime = true;
-                    continue;
-                }
+                warpedSourceTimeBuffer[static_cast<size_t> (k)] = editedSourceStartTime + static_cast<double> (k) * editedTimeStepPerSample;
+                shiftScratchBuffer[static_cast<size_t> (k)] = 0.0f;
+            }
+        }
 
-                for (int ch = 0; ch < numChannels; ++ch)
-                {
-                    if (ch < static_cast<int> (shifters.size()) && shifters[ch] != nullptr)
-                        shifters[ch]->prime (primeBuffer.getReadPointer (ch), latencySamples);
-                }
+        double minTargetSample = 1e18;
+        double maxTargetSample = -1e18;
+        for (int k = 0; k < overlapSamples; ++k)
+        {
+            const double sPos = warpedSourceTimeBuffer[static_cast<size_t> (k)] * sourceSampleRate;
+            warpedSourceSampleBuffer[static_cast<size_t> (k)] = sPos;
+            minTargetSample = std::min (minTargetSample, sPos);
+            maxTargetSample = std::max (maxTargetSample, sPos);
+        }
+
+        const bool mustResync = transportDiscontinuity
+                                || (pitchRegion != lastActiveRegion)
+                                || (startSample > 0)
+                                || needsResync
+                                || ! timePitchEngine.isInitialized();
+
+        bool forceResync = mustResync;
+        if (! forceResync)
+        {
+            const double curMin = timePitchEngine.getMinActiveSourcePos();
+            const double curMax = timePitchEngine.getMaxActiveSourcePos();
+            if (std::abs (curMin - minTargetSample) > 0.12 * sourceSampleRate
+                || std::abs (curMax - maxTargetSample) > 0.12 * sourceSampleRate)
+            {
+                forceResync = true;
+            }
+        }
+
+        const int64_t padBefore = static_cast<int64_t> (std::ceil (0.065 * sourceSampleRate));
+        const int64_t padAfter  = static_cast<int64_t> (std::ceil (0.085 * sourceSampleRate));
+
+        double spanMin = minTargetSample;
+        double spanMax = maxTargetSample;
+        if (! forceResync)
+        {
+            spanMin = std::min (spanMin, timePitchEngine.getMinActiveSourcePos());
+            spanMax = std::max (spanMax, timePitchEngine.getMaxActiveSourcePos());
+        }
+
+        int64_t winStartSample = static_cast<int64_t> (std::floor (spanMin)) - padBefore;
+        int64_t winEndSample   = static_cast<int64_t> (std::ceil (spanMax)) + padAfter;
+        int windowNumSamples   = static_cast<int> (std::max<int64_t> (1, winEndSample - winStartSample));
+
+        if (windowNumSamples > sourceWindowBuffer.getNumSamples())
+        {
+            if (realtime == juce::AudioProcessor::Realtime::no)
+            {
+                sourceWindowBuffer.setSize (scratchChannels, windowNumSamples, false, false, true);
             }
             else
             {
-                for (int ch = 0; ch < numChannels; ++ch)
+                // Collapse span to current block target and resync cleanly without RT reallocation
+                forceResync = true;
+                winStartSample = static_cast<int64_t> (std::floor (minTargetSample)) - padBefore;
+                winEndSample   = static_cast<int64_t> (std::ceil (maxTargetSample)) + padAfter;
+                windowNumSamples = static_cast<int> (std::max<int64_t> (1, winEndSample - winStartSample));
+                if (windowNumSamples > sourceWindowBuffer.getNumSamples())
                 {
-                    if (ch < static_cast<int> (shifters.size()) && shifters[ch] != nullptr)
-                        shifters[ch]->reset();
+                    needsResync = true;
+                    continue;
                 }
             }
-
-            needsReprime = false;
-            fadeInSamplesRemaining = fadeInTotalSamples;
         }
 
-        const double sourceLatencySamples = static_cast<double> (latencySamples) * (sourceSampleRate / effectivePlaybackRate);
-        const bool mainOk = readSourceWindow (readerIt->second,
-                                              tempProcessingBuffer,
-                                              startSample,
-                                              overlapSamples,
-                                              exactSourceSample + sourceLatencySamples,
-                                              sourceSampleRate,
-                                              effectivePlaybackRate);
-        if (! mainOk)
+        const int srcChannelsToRead = std::min (static_cast<int> (readerPtr->numChannels), sourceWindowBuffer.getNumChannels());
+        for (int ch = 0; ch < srcChannelsToRead; ++ch)
+            sourceWindowBuffer.clear (ch, 0, windowNumSamples);
+
+        const int64_t readStart = std::max<int64_t> (0, winStartSample);
+        const int64_t readEnd   = std::min<int64_t> (readerPtr->lengthInSamples, winEndSample);
+        const int readCount     = static_cast<int> (std::max<int64_t> (0, readEnd - readStart));
+
+        if (readCount > 0)
         {
-            needsReprime = true;
-            continue;
+            const int destOffset = static_cast<int> (readStart - winStartSample);
+            readerIt->second.setReadTimeout (realtime == juce::AudioProcessor::Realtime::no ? 100 : 0);
+            const bool ok = readerPtr->read (&sourceWindowBuffer, destOffset, readCount, readStart, true, true);
+            if (! ok)
+            {
+                if (useBufferedReaders)
+                    sharedTimesliceThread->notify();
+                needsResync = true;
+                continue;
+            }
+        }
+
+        if (forceResync || std::abs (sourceSampleRate - lastPreparedSourceRate) > 0.5)
+        {
+            timePitchEngine.prepare (safePlaybackRate, sourceSampleRate);
+            lastPreparedSourceRate = sourceSampleRate;
+        }
+
+        if (forceResync)
+        {
+            timePitchEngine.reset (warpedSourceSampleBuffer[0]);
+            timePitchEngine.setInitialSmoothedShift (shiftScratchBuffer[0]);
+            needsResync = false;
+            fadeInSamplesRemaining = fadeInTotalSamples;
+            lastActiveRegion = pitchRegion;
         }
 
         anyRegionOverlapped = true;
 
-        if (static_cast<int> (shiftScratchBuffer.size()) < overlapSamples)
-            shiftScratchBuffer.resize (static_cast<size_t> (overlapSamples), 0.0f);
-
-        pitchRegion->computePitchShiftsForBlock (sourceStartTime,
-                                                 sourceTimeStepPerSample,
-                                                 overlapSamples,
-                                                 correctionAmount,
-                                                 shiftScratchBuffer.data(),
-                                                 lastValidTargetShift);
-
-        if (mustPrime)
-        {
-            const float initialShift = shiftScratchBuffer[0];
-            smoothedShiftSemitones = std::isfinite (initialShift) ? initialShift : 0.0f;
-            lastActiveRegion = pitchRegion;
-        }
-
-        const bool isMonoSource = (readerPtr->numChannels == 1);
-
-        // Apply WSOLA pitch shifting per overlapping sample with ~18ms natural pitch glide
-        for (int i = startSample; i < endSample; ++i)
-        {
-            float shiftAmount = shiftScratchBuffer[static_cast<size_t> (i - startSample)];
-            if (! std::isfinite (shiftAmount))
-                shiftAmount = 0.0f;
-
-            smoothedShiftSemitones = smoothCoeff * smoothedShiftSemitones + (1.0f - smoothCoeff) * shiftAmount;
-            if (! std::isfinite (smoothedShiftSemitones))
-                smoothedShiftSemitones = 0.0f;
-
-            float fadeGain = 1.0f;
-            if (fadeInSamplesRemaining > 0)
-            {
-                const int elapsed = fadeInTotalSamples - fadeInSamplesRemaining;
-                const float progress = static_cast<float> (elapsed + 1) / static_cast<float> (std::max (1, fadeInTotalSamples));
-                fadeGain = 0.5f * (1.0f - std::cos (juce::MathConstants<float>::pi * std::clamp (progress, 0.0f, 1.0f)));
-                --fadeInSamplesRemaining;
-            }
-
-            if (isMonoSource && ! shifters.empty() && shifters[0] != nullptr)
-            {
-                shifters[0]->setPitchShift (smoothedShiftSemitones);
-
-                const float sampleInput = tempProcessingBuffer.getSample (0, i);
-                float sampleOutput = 0.0f;
-                shifters[0]->process (&sampleInput, &sampleOutput, 1);
-                sampleOutput *= fadeGain;
-
-                for (int ch = 0; ch < numChannels; ++ch)
-                    buffer.setSample (ch, i, buffer.getSample (ch, i) + sampleOutput);
-            }
-            else
-            {
-                for (int ch = 0; ch < numChannels; ++ch)
-                {
-                    if (ch < static_cast<int> (shifters.size()) && shifters[ch] != nullptr)
-                    {
-                        shifters[ch]->setPitchShift (smoothedShiftSemitones);
-
-                        const float sampleInput = tempProcessingBuffer.getSample (ch, i);
-                        float sampleOutput = 0.0f;
-                        shifters[ch]->process (&sampleInput, &sampleOutput, 1);
-
-                        buffer.setSample (ch, i, buffer.getSample (ch, i) + sampleOutput * fadeGain);
-                    }
-                }
-            }
-        }
+        timePitchEngine.processBlock (sourceWindowBuffer.getArrayOfReadPointers(),
+                                      srcChannelsToRead,
+                                      winStartSample,
+                                      windowNumSamples,
+                                      buffer.getArrayOfWritePointers(),
+                                      startSample,
+                                      numChannels,
+                                      overlapSamples,
+                                      warpedSourceSampleBuffer.data(),
+                                      shiftScratchBuffer.data(),
+                                      smoothCoeff,
+                                      fadeInSamplesRemaining,
+                                      fadeInTotalSamples);
     }
 
     if (! anyRegionOverlapped)
@@ -1371,6 +1697,11 @@ PitchTunePluginDocumentController::~PitchTunePluginDocumentController()
         playbackRenderers.clear();
     }
     threadPool.removeAllJobs (true, 5000);
+}
+
+void PitchTunePluginDocumentController::updateHostMusicalInfo (const juce::AudioPlayHead::PositionInfo& pos, double fallbackSampleRate) noexcept
+{
+    extractHostMusicalInfo (pos, fallbackSampleRate, hostBpm, hostTimeSigNumerator, hostTimeSigDenominator, hostGridOriginSeconds);
 }
 
 void PitchTunePluginDocumentController::willBeginEditing (juce::ARADocument* document)
@@ -1478,7 +1809,7 @@ bool PitchTunePluginDocumentController::doRestoreObjectsFromStream (juce::ARAInp
     const int32_t version = input.readInt();
     const int32_t entryCount = input.readInt();
 
-    if (input.failed() || magic != kArchiveMagic || (version != 1 && version != 2) || entryCount < 0)
+    if (input.failed() || magic != kArchiveMagic || (version != 1 && version != 2 && version != 3) || entryCount < 0)
         return false;
 
     struct RestoredEntry
@@ -1511,6 +1842,18 @@ bool PitchTunePluginDocumentController::doRestoreObjectsFromStream (juce::ARAInp
             note.originalMidiNote = input.readInt();
             note.targetMidiNote = input.readInt();
             note.targetCentsOffset = (version >= 2) ? input.readFloat() : 0.0f;
+
+            if (version >= 3)
+            {
+                note.editedStartTime = input.readDouble();
+                note.editedEndTime = input.readDouble();
+            }
+            else
+            {
+                note.editedStartTime = note.startTime;
+                note.editedEndTime = note.endTime;
+            }
+
             const int32_t curveSize = input.readInt();
 
             if (input.failed() || curveSize < 0 || curveSize > 10000000)
@@ -1742,6 +2085,8 @@ bool PitchTunePluginDocumentController::doStoreObjectsToStream (juce::ARAOutputS
             ok = ok && output.writeInt (note.originalMidiNote);
             ok = ok && output.writeInt (note.targetMidiNote);
             ok = ok && output.writeFloat (note.targetCentsOffset);
+            ok = ok && output.writeDouble (note.editedStartTime);
+            ok = ok && output.writeDouble (note.editedEndTime);
             ok = ok && output.writeInt (static_cast<int32_t> (note.pitchCurve.size()));
 
             for (float pitchHz : note.pitchCurve)
@@ -1973,6 +2318,13 @@ PitchTunePluginAudioProcessor::PitchTunePluginAudioProcessor()
         100.0f,
         50.0f
     ));
+
+    addParameter (snapModeParam = new juce::AudioParameterChoice (
+        "snap_mode",
+        "Snap",
+        { "Off", "1/4", "1/8", "1/16" },
+        3
+    ));
 }
 
 PitchTunePluginAudioProcessor::~PitchTunePluginAudioProcessor()
@@ -2126,10 +2478,24 @@ void PitchTunePluginAudioProcessor::processBlock (juce::AudioBuffer<float>& buff
     juce::ignoreUnused (midiMessages);
     juce::ScopedNoDenormals noDenormals;
 
-    if (correctionAmountParam != nullptr)
+    auto* customDoc = getPitchDocumentController();
+
+    if (correctionAmountParam != nullptr && customDoc != nullptr)
+        customDoc->setPitchCorrectionAmount (correctionAmountParam->get() / 100.0f);
+
+    if (auto* ph = getPlayHead())
     {
-        if (auto* customDoc = getPitchDocumentController())
-            customDoc->setPitchCorrectionAmount (correctionAmountParam->get() / 100.0f);
+        if (auto pos = ph->getPosition())
+        {
+            if (auto t = pos->getTimeInSeconds())
+                fallbackPlayheadSeconds.store (*t, std::memory_order_relaxed);
+
+            extractHostMusicalInfo (*pos, currentSampleRate,
+                                    fallbackBpm, fallbackTimeSigNumerator, fallbackTimeSigDenominator, fallbackGridOriginSeconds);
+
+            if (customDoc != nullptr)
+                customDoc->updateHostMusicalInfo (*pos, currentSampleRate);
+        }
     }
 
     if (isBoundToARA())
@@ -2139,15 +2505,6 @@ void PitchTunePluginAudioProcessor::processBlock (juce::AudioBuffer<float>& buff
 
         processBlockForARA (buffer, isNonRealtime() ? juce::AudioProcessor::Realtime::no : juce::AudioProcessor::Realtime::yes, getPlayHead());
         return;
-    }
-
-    if (auto* ph = getPlayHead())
-    {
-        if (auto pos = ph->getPosition())
-        {
-            if (auto t = pos->getTimeInSeconds())
-                fallbackPlayheadSeconds.store (*t, std::memory_order_relaxed);
-        }
     }
 
     auto totalNumInputChannels  = getTotalNumInputChannels();
@@ -2232,6 +2589,8 @@ void PitchTunePluginAudioProcessor::getStateInformation (juce::MemoryBlock& dest
     xml->setAttribute ("scaleIndex", scaleParam->getIndex());
     if (correctionAmountParam != nullptr)
         xml->setAttribute ("correctionAmount", (double) correctionAmountParam->get());
+    if (snapModeParam != nullptr)
+        xml->setAttribute ("snapMode", snapModeParam->getIndex());
     copyXmlToBinary (*xml, destData);
 }
 
@@ -2252,6 +2611,12 @@ void PitchTunePluginAudioProcessor::setStateInformation (const void* data, int s
                 *correctionAmountParam = savedCorrection;
                 if (auto* customDoc = getPitchDocumentController())
                     customDoc->setPitchCorrectionAmount (savedCorrection / 100.0f);
+            }
+
+            if (snapModeParam != nullptr)
+            {
+                const int savedSnap = std::clamp (xmlState->getIntAttribute ("snapMode", 3), 0, 3);
+                *snapModeParam = savedSnap;
             }
         }
     }

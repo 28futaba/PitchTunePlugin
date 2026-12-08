@@ -18,7 +18,8 @@
 
 //==============================================================================
 /**
-    The ARA-enabled plugin editor. It hosts the scrolling viewport with the piano roll.
+    The ARA-enabled plugin editor. It hosts the scrolling viewport with the piano roll,
+    Pitch / Timing edit mode toggle, musical grid snap selector, Center slider, and Re-Analyze button.
 */
 class PitchTunePluginAudioProcessorEditor  : public juce::AudioProcessorEditor,
                                              public juce::AudioProcessorEditorARAExtension,
@@ -32,12 +33,14 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     
-    // Timer callback to refresh visual elements
+    // Timer callback to synchronize DAW parameters with header controls
     void timerCallback() override;
 
     juce::AudioProcessorEditorARAExtension* getARAClientExtensions() override { return this; }
 
 private:
+    void setActiveEditMode (PianoRollComponent::EditMode mode);
+
     PitchTunePluginAudioProcessor& audioProcessor;
 
     // GUI scroll layout
@@ -47,11 +50,15 @@ private:
     PianoRollComponent pianoRoll;
 
     // Header controls and labels
-    juce::TextButton analyzeButton;
     juce::Label titleLabel;
+    juce::TextButton pitchModeButton;
+    juce::TextButton timingModeButton;
     juce::Label hintLabel;
+    juce::Label snapLabel;
+    juce::ComboBox snapComboBox;
     juce::Label correctionLabel;
     juce::Slider correctionSlider;
+    juce::TextButton analyzeButton;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PitchTunePluginAudioProcessorEditor)
 };

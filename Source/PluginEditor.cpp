@@ -23,19 +23,55 @@ PitchTunePluginAudioProcessorEditor::PitchTunePluginAudioProcessorEditor (PitchT
       pianoRoll (p)
 {
     // Setup title label
-    titleLabel.setText ("PitchTune ARA 2.0 Editor", juce::dontSendNotification);
+    titleLabel.setText ("PitchTune", juce::dontSendNotification);
     titleLabel.setFont (juce::FontOptions ("Inter", 16.0f, juce::Font::bold));
     titleLabel.setColour (juce::Label::textColourId, juce::Colours::cyan);
     addAndMakeVisible (titleLabel);
 
-    // Setup editing hint label
-    hintLabel.setText ("Drag: Pitch | Alt+Drag: Cents | R-Click: Split | Shift+R-Click: Merge | Dbl-Click: Reset | Ctrl+Wheel: Zoom",
-                       juce::dontSendNotification);
+    // Setup Pitch / Timing hybrid mode toggle buttons
+    pitchModeButton.setButtonText ("Pitch");
+    pitchModeButton.setConnectedEdges (juce::Button::ConnectedOnRight);
+    pitchModeButton.onClick = [this] { setActiveEditMode (PianoRollComponent::EditMode::Pitch); };
+    addAndMakeVisible (pitchModeButton);
+
+    timingModeButton.setButtonText ("Timing");
+    timingModeButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
+    timingModeButton.onClick = [this] { setActiveEditMode (PianoRollComponent::EditMode::Timing); };
+    addAndMakeVisible (timingModeButton);
+
+    // Setup editing hint label (updates dynamically per mode)
     hintLabel.setFont (juce::FontOptions ("Inter", 11.0f, juce::Font::plain));
     hintLabel.setColour (juce::Label::textColourId, juce::Colour (0xff9a9ab0));
     hintLabel.setJustificationType (juce::Justification::centredLeft);
     hintLabel.setMinimumHorizontalScale (0.5f);
     addAndMakeVisible (hintLabel);
+
+    // Setup musical grid snap selector
+    snapLabel.setText ("Snap:", juce::dontSendNotification);
+    snapLabel.setFont (juce::FontOptions ("Inter", 12.0f, juce::Font::bold));
+    snapLabel.setColour (juce::Label::textColourId, juce::Colour (0xffccccdd));
+    snapLabel.setJustificationType (juce::Justification::centredRight);
+    addAndMakeVisible (snapLabel);
+
+    snapComboBox.addItem ("Off",  1);
+    snapComboBox.addItem ("1/4",  2);
+    snapComboBox.addItem ("1/8",  3);
+    snapComboBox.addItem ("1/16", 4);
+
+    const int initialSnapIdx = (audioProcessor.getSnapModeParameter() != nullptr)
+                                   ? std::clamp (audioProcessor.getSnapModeParameter()->getIndex(), 0, 3)
+                                   : 3;
+    snapComboBox.setSelectedId (initialSnapIdx + 1, juce::dontSendNotification);
+    pianoRoll.setSnapDivision (static_cast<PianoRollComponent::SnapDivision> (initialSnapIdx));
+
+    snapComboBox.onChange = [this]
+    {
+        const int idx = std::clamp (snapComboBox.getSelectedId() - 1, 0, 3);
+        if (auto* param = audioProcessor.getSnapModeParameter())
+            *param = idx;
+        pianoRoll.setSnapDivision (static_cast<PianoRollComponent::SnapDivision> (idx));
+    };
+    addAndMakeVisible (snapComboBox);
 
     // Setup intra-note pitch centering slider
     correctionLabel.setText ("Center:", juce::dontSendNotification);
@@ -45,7 +81,7 @@ PitchTunePluginAudioProcessorEditor::PitchTunePluginAudioProcessorEditor (PitchT
     addAndMakeVisible (correctionLabel);
 
     correctionSlider.setSliderStyle (juce::Slider::LinearHorizontal);
-    correctionSlider.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 46, 22);
+    correctionSlider.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 44, 22);
     correctionSlider.setRange (0.0, 100.0, 1.0);
     correctionSlider.setTextValueSuffix ("%");
 
@@ -85,10 +121,12 @@ PitchTunePluginAudioProcessorEditor::PitchTunePluginAudioProcessorEditor (PitchT
     viewport.setScrollBarsShown (true, true);
     addAndMakeVisible (viewport);
 
+    setActiveEditMode (PianoRollComponent::EditMode::Pitch);
+
     // Enable plugin window resizing and center initial scroll around vocal middle C (C4)
     setResizable (true, true);
-    setResizeLimits (560, 340, 2560, 1440);
-    setSize (840, 520);
+    setResizeLimits (660, 360, 2560, 1440);
+    setSize (920, 540);
 
     const int c4Y = (61 - 1 - (60 - 36)) * 18;
     viewport.setViewPosition (0, std::max (0, c4Y - ((getHeight() - 40) / 2)));
@@ -99,6 +137,35 @@ PitchTunePluginAudioProcessorEditor::PitchTunePluginAudioProcessorEditor (PitchT
 PitchTunePluginAudioProcessorEditor::~PitchTunePluginAudioProcessorEditor()
 {
     stopTimer();
+}
+
+void PitchTunePluginAudioProcessorEditor::setActiveEditMode (PianoRollComponent::EditMode mode)
+{
+    pianoRoll.setEditMode (mode);
+
+    const bool isPitch = (mode == PianoRollComponent::EditMode::Pitch);
+    const juce::Colour activeBg (isPitch ? 0xff008fb3 : 0xff009973);
+    const juce::Colour inactiveBg (0xff232332);
+
+    pitchModeButton.setColour (juce::TextButton::buttonColourId, isPitch ? activeBg : inactiveBg);
+    pitchModeButton.setColour (juce::TextButton::textColourOffId, isPitch ? juce::Colours::white : juce::Colour (0xff9a9ab0));
+
+    timingModeButton.setColour (juce::TextButton::buttonColourId, ! isPitch ? activeBg : inactiveBg);
+    timingModeButton.setColour (juce::TextButton::textColourOffId, ! isPitch ? juce::Colours::white : juce::Colour (0xff9a9ab0));
+
+    if (isPitch)
+    {
+        hintLabel.setText ("Drag: Pitch | Edges: Stretch | Alt: Cents | R-Click: Split | Shift+R-Click: Merge | Dbl-Click: Reset",
+                           juce::dontSendNotification);
+    }
+    else
+    {
+        hintLabel.setText ("Drag: Move Timing | Edges: Stretch | Alt: Free (No Snap) | R-Click: Split | Dbl-Click: Reset Timing",
+                           juce::dontSendNotification);
+    }
+
+    pitchModeButton.repaint();
+    timingModeButton.repaint();
 }
 
 //==============================================================================
@@ -117,15 +184,23 @@ void PitchTunePluginAudioProcessorEditor::resized()
     auto area = getLocalBounds();
     
     // Header layout
-    auto headerArea = area.removeFromTop (40).reduced (10, 5);
-    titleLabel.setBounds (headerArea.removeFromLeft (185));
-    analyzeButton.setBounds (headerArea.removeFromRight (105));
+    auto headerArea = area.removeFromTop (40).reduced (10, 6);
+    titleLabel.setBounds (headerArea.removeFromLeft (92));
+    headerArea.removeFromLeft (6);
+    pitchModeButton.setBounds (headerArea.removeFromLeft (56));
+    timingModeButton.setBounds (headerArea.removeFromLeft (62));
+
+    analyzeButton.setBounds (headerArea.removeFromRight (88));
     headerArea.removeFromRight (8);
-    correctionSlider.setBounds (headerArea.removeFromRight (150));
-    correctionLabel.setBounds (headerArea.removeFromRight (52));
-    headerArea.removeFromLeft (8);
+    correctionSlider.setBounds (headerArea.removeFromRight (126));
+    correctionLabel.setBounds (headerArea.removeFromRight (48));
     headerArea.removeFromRight (8);
-    hintLabel.setVisible (headerArea.getWidth() >= 110);
+    snapComboBox.setBounds (headerArea.removeFromRight (64));
+    snapLabel.setBounds (headerArea.removeFromRight (38));
+
+    headerArea.removeFromLeft (10);
+    headerArea.removeFromRight (8);
+    hintLabel.setVisible (headerArea.getWidth() >= 90);
     hintLabel.setBounds (headerArea);
 
     // Viewport layout (everything else)
@@ -142,5 +217,15 @@ void PitchTunePluginAudioProcessorEditor::timerCallback()
 
         if (auto* docController = audioProcessor.getPitchDocumentController())
             docController->setPitchCorrectionAmount (paramPct / 100.0f);
+    }
+
+    if (auto* snapParam = audioProcessor.getSnapModeParameter())
+    {
+        const int idx = std::clamp (snapParam->getIndex(), 0, 3);
+        if (snapComboBox.getSelectedId() != idx + 1)
+        {
+            snapComboBox.setSelectedId (idx + 1, juce::dontSendNotification);
+            pianoRoll.setSnapDivision (static_cast<PianoRollComponent::SnapDivision> (idx));
+        }
     }
 }
